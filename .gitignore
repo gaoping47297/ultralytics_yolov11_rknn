@@ -145,6 +145,7 @@ datasets/
 runs/
 wandb/
 .DS_Store
+/GPexport_onnx_for_rknn.py
 
 # Neural Network weights -----------------------------------------------------------------------------------------------
 weights/
@@ -170,3 +171,4 @@ pnnx*
 
 # calibration image
 calibration_*.npy
+

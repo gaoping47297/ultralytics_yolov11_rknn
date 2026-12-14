@@ -11,6 +11,7 @@ from ultralytics.nn.modules import (
     AIFI,
     C1,
     C2,
+    C2PSA,
     C3,
     C3TR,
     ELAN1,
@@ -26,7 +27,9 @@ from ultralytics.nn.modules import (
     C2f,
     C2fAttn,
     C2fCIB,
+    C2fPSA,
     C3Ghost,
+    C3k2,
     C3x,
     CBFuse,
     CBLinear,
@@ -35,6 +38,7 @@ from ultralytics.nn.modules import (
     Conv,
     Conv2,
     ConvTranspose,
+    CoordAtt,
     Detect,
     DWConv,
     DWConvTranspose2d,
@@ -53,9 +57,14 @@ from ultralytics.nn.modules import (
     RTDETRDecoder,
     SCDown,
     Segment,
+    SL_C2fDCB,
+    SL_C3k2DCB,
+    SL_Conv,
+    SPDConv,
     WorldDetect,
     v10Detect,
 )
+from ultralytics.nn.modules.conv import CBAM
 from ultralytics.utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, colorstr, emojis, yaml_load
 from ultralytics.utils.checks import check_requirements, check_suffix, check_yaml
 from ultralytics.utils.loss import (
@@ -886,8 +895,9 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
     max_channels = float("inf")
     nc, act, scales = (d.get(x) for x in ("nc", "activation", "scales"))
     depth, width, kpt_shape = (d.get(x, 1.0) for x in ("depth_multiple", "width_multiple", "kpt_shape"))
+    legacy = True  # True for v3/v5/v8/v9 Detect; False for YOLO11 DWConv cls head
+    scale = d.get("scale") or ""
     if scales:
-        scale = d.get("scale")
         if not scale:
             scale = tuple(scales.keys())[0]
             LOGGER.warning(f"WARNING ⚠️ no model scale passed. Assuming scale='{scale}'.")
@@ -925,6 +935,9 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
             C1,
             C2,
             C2f,
+            C2fPSA,
+            C2PSA,
+            C3k2,
             RepNCSPELAN4,
             ELAN1,
             ADown,
@@ -941,6 +954,11 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
             PSA,
             SCDown,
             C2fCIB,
+            SPDConv,
+            SL_Conv,
+            SL_C2fDCB,
+            SL_C3k2DCB,
+            CBAM,
         }:
             c1, c2 = ch[f], args[0]
             if c2 != nc:  # if c2 not equal to number of classes (i.e. for Classify() output)
@@ -952,9 +970,36 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
                 )  # num heads
 
             args = [c1, c2, *args[1:]]
-            if m in {BottleneckCSP, C1, C2, C2f, C2fAttn, C3, C3TR, C3Ghost, C3x, RepC3, C2fCIB}:
+            if m in {
+                BottleneckCSP,
+                C1,
+                C2,
+                C2f,
+                C2fAttn,
+                C2fPSA,
+                C2PSA,
+                C3,
+                C3TR,
+                C3Ghost,
+                C3x,
+                C3k2,
+                RepC3,
+                C2fCIB,
+                SL_C2fDCB,
+                SL_C3k2DCB,
+            }:
                 args.insert(2, n)  # number of repeats
                 n = 1
+            if m is C3k2:  # YOLO11: m/l/x use C3k inner blocks
+                legacy = False
+                if scale in {"m", "l", "x"}:
+                    args[3:4] = [True]
+            if m is SL_C3k2DCB:
+                legacy = False
+                if scale in {"m", "l", "x"}:
+                    args[3:4] = [True]
+            if m in {C2PSA, C2fPSA}:
+                legacy = False
         elif m is AIFI:
             args = [ch[f], *args]
         elif m in {HGStem, HGBlock}:
@@ -969,10 +1014,16 @@ def parse_model(d, ch, verbose=True):  # model_dict, input_channels(3)
             args = [ch[f]]
         elif m is Concat:
             c2 = sum(ch[x] for x in f)
+        elif m is CoordAtt:
+            # attention keeps channels unchanged; YAML args are reduction etc.
+            c2 = ch[f]
+            args = [ch[f], *args]
         elif m in {Detect, WorldDetect, Segment, Pose, OBB, ImagePoolingAttn, v10Detect}:
             args.append([ch[x] for x in f])
             if m is Segment:
                 args[2] = make_divisible(min(args[2], max_channels) * width, 8)
+            if m in {Detect, Segment, Pose, OBB}:
+                m.legacy = legacy
         elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
             args.insert(1, [ch[x] for x in f])
         elif m is CBLinear:
@@ -1031,7 +1082,8 @@ def guess_model_scale(model_path):
     with contextlib.suppress(AttributeError):
         import re
 
-        return re.search(r"yolov\d+([nslmx])", Path(model_path).stem).group(1)  # n, s, m, l, or x
+        # Supports yolov8n, yolo11n, yoloe-11s, etc.
+        return re.search(r"yolo(e-)?[v]?\d+([nslmx])", Path(model_path).stem).group(2)
     return ""
 
 
